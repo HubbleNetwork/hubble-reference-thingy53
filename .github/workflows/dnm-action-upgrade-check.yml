@@ -1,0 +1,96 @@
+# DNM: temporary check of the upgraded actions on GitHub-hosted runners.
+# Not for merging. It lives only on the -dnm branch.
+name: DNM action upgrade check
+
+on:
+  push:
+    branches: [szczys/pin-github-actions-dnm]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  # Auto Assign runs on pull_request_target, which uses the workflow from the
+  # base branch, so the real PR never runs github-script v9. Run the same
+  # client and context code here with a read-only call instead of
+  # addAssignees, so nothing gets assigned.
+  github-script:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check owner can be assigned (github-script)
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const number = context.payload.issue?.number ?? context.payload.pull_request?.number;
+            core.info(`issue/PR number from payload on ${context.eventName}: ${number}`);
+            const res = await github.rest.issues.checkUserCanBeAssigned({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              assignee: 'ceolin',
+            });
+            core.info(`checkUserCanBeAssigned status: ${res.status}`);
+            if (typeof github.rest.issues.addAssignees !== 'function') {
+              core.setFailed('github.rest.issues.addAssignees is missing');
+            }
+
+  # Same steps as build-check.yaml, from a push (no PR ref). Pass prediction
+  # is turned off for this build only, because it needs HUBBLE_API_TOKEN,
+  # which Build doesn't have on PRs either.
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Setup Zephyr project (SDK + modules)
+        uses: zephyrproject-rtos/action-zephyr-setup@cc223fe61661d8573c1cd3f95f72f90cce729ae9 # v1.0.16
+        with:
+          toolchains: arm-zephyr-eabi
+          app-path: .
+
+      - name: Build without pass prediction
+        run: |
+          set -euxo pipefail
+          west blobs fetch
+          west build -p -b thingy53/nrf5340/cpuapp app --sysbuild -- -Dapp_CONFIG_APP_USE_PASS_PREDICTION=n
+          find build -maxdepth 3 -name "*.hex" -exec ls -l {} +
+
+  # Same steps as compliance.yaml before the checks themselves, from a push.
+  # The real PR runs Compliance too; this adds a run with a warm-cache save.
+  compliance-actions:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.11
+
+      - name: cache-pip
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('.github/workflows/compliance.yaml') }}
+
+      - name: Install dependencies and run git through the persisted token
+        run: |
+          set -euxo pipefail
+          pip install clang-format gitlint
+          git fetch origin main
+          git clang-format --verbose --extensions c,h --diff --diffstat origin/main
+          gitlint --commits origin/main..
